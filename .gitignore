@@ -10,6 +10,8 @@ __pycache__/
 .venv/
 venv/
 .env
+.pytest_cache/
+.ruff_cache/
 
 # os
 .DS_Store

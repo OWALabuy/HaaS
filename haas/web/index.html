@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>HaaS 操作者面板</title>
+    <link rel="stylesheet" href="/static/style.css">
+  </head>
+  <body>
+    <header>
+      <div>
+        <p class="eyebrow">HUMAN-AS-A-SERVICE</p>
+        <h1>操作者面板</h1>
+      </div>
+      <div id="connection" class="status offline">正在连接</div>
+    </header>
+    <main>
+      <aside>
+        <div class="aside-title">
+          <h2>等待队列</h2>
+          <span id="job-count">0</span>
+        </div>
+        <div id="job-list" class="job-list"></div>
+      </aside>
+      <section id="empty-state" class="empty-state">
+        <p>暂无请求</p>
+        <span>收到聊天补全请求后，会在这里显示完整上下文。</span>
+      </section>
+      <section id="workspace" class="workspace hidden">
+        <div id="job-meta" class="job-meta"></div>
+        <div class="context">
+          <div class="section-heading">
+            <h2>请求上下文</h2>
+            <span id="tool-choice"></span>
+          </div>
+          <div id="messages" class="messages"></div>
+          <details id="tools-panel" class="tools-panel">
+            <summary>可用工具</summary>
+            <div id="tools"></div>
+          </details>
+          <details class="params-panel">
+            <summary>其他参数</summary>
+            <pre id="params"></pre>
+          </details>
+        </div>
+        <div class="composer">
+          <div class="section-heading">
+            <h2>构造响应</h2>
+            <span id="response-state"></span>
+          </div>
+          <div>
+            <label>已发送（锁定）</label>
+            <div id="committed" class="committed">
+              <span class="placeholder">尚未发送内容</span>
+            </div>
+          </div>
+          <div>
+            <label for="draft">草稿</label>
+            <textarea id="draft" rows="7" placeholder="输入回复，发送后不可撤回"></textarea>
+          </div>
+          <div id="tool-form" class="tool-form hidden">
+            <div class="tool-form-head">
+              <label for="tool-select">工具调用</label>
+              <button id="close-tool" class="text-button" type="button">关闭</button>
+            </div>
+            <select id="tool-select"></select>
+            <textarea id="tool-arguments" rows="8"></textarea>
+            <p id="tool-error" class="error"></p>
+            <button id="submit-tool" class="secondary" type="button">提交工具调用</button>
+          </div>
+          <div class="actions">
+            <button id="send" type="button">发送</button>
+            <button id="add-tool" class="secondary" type="button">+ 工具调用</button>
+            <select id="finish-reason" aria-label="结束原因">
+              <option value="">自动选择结束原因</option>
+              <option value="stop">stop</option>
+              <option value="tool_calls">tool_calls</option>
+              <option value="length">length</option>
+            </select>
+            <button id="finish" class="danger" type="button">结束</button>
+          </div>
+        </div>
+      </section>
+    </main>
+    <div id="notices" class="notices"></div>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
