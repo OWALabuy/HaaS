@@ -1,6 +1,6 @@
 # Roadmap:Anthropic 兼容协议
 
-> 非 v1。记录方向与预留缝。动工时升格为实现规格。
+> 非 v1。记录方向与预留的扩展点。动工时升格为实现规格。
 
 v1 先做 OpenAI 兼容(生态最广、最方便接 agent 调试)。Anthropic 兼容随后，作为第二个适配器接入。
 
@@ -18,10 +18,10 @@ v1 先做 OpenAI 兼容(生态最广、最方便接 agent 调试)。Anthropic �
 - **停止原因**:`stop_reason`(`end_turn` / `tool_use` / `max_tokens` ...)。
 - **思考**:原生 `thinking` content block(带 signature)，见 [`reasoning.md`](reasoning.md)。
 
-## 预留缝
+## 预留的扩展点
 
 - `gateway/protocol.py` 的 Adapter 抽象基类(v1 已留)。新增 `AnthropicAdapter`:
   负责"请求 → 内部 Job"解析 与 "内部缓冲 → Anthropic 线协议(流式/非流式)"序列化。
 - **归一化时机**:v1 为简单起见，Job 直接持有 OpenAI 形态的 `messages`/`tool_calls`(见 `../v1/spec.md` §7)。
   引入 Anthropic 时，再把内部表示抽成**协议无关模型**、由各 Adapter 负责双向转换——届时面板、
-  JobRegistry、响应来源只认内部模型。这次抽象限定在本阶段做，**不要求 v1 提前买单**。
+  JobRegistry、响应来源只认内部模型。这次抽象限定在本阶段做，**不要求 v1 提前承担**。

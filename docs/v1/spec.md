@@ -22,7 +22,7 @@
 
 数据流(流式请求为例):
 1. 调用方发请求 → 网关鉴权 → 解析为内部 `Job`，入注册表。
-2. 网关**立即**回 `200 + text/event-stream`，开始发心跳吊住连接；同时通过 WS 把 `job.new` 推给面板。
+2. 网关**立即**回 `200 + text/event-stream`，开始发心跳维持连接；同时通过 WS 把 `job.new` 推给面板。
 3. 操作者阅读完整上下文，在草稿区打字。点"发送" → 面板发 `job.append` → 网关把这段伪造成 SSE content delta 推给调用方。可重复。
 4. (可选)操作者填工具调用 → `job.tool_call` → 网关发 tool_call delta。
 5. 操作者点"结束" → `job.finish` → 网关发带 `finish_reason` 的收尾 chunk + `[DONE]`，关闭连接。
@@ -66,15 +66,23 @@ class Job:
 ### 2.2 JobState 状态机
 
 ```
- PENDING ──(首次 append/tool_call)──► RESPONDING ──(finish)──► COMPLETED
-    │                                      │
-    └────────── CANCELLED (调用方断连 / 出错) ◄────────┘
+ PENDING ──(首次 append/tool_call)──► RESPONDING ──(finish)──► FINISHING ──(冲刷完成)──► COMPLETED
+    │              │                          │                     │
+    └──────────────┴── CANCELLED (调用方断连 / 超时 / 出错) ◄────────┘
 ```
 
-- `PENDING`:已入队，连接已挂起(流式已在发心跳)。
-- `RESPONDING`:已开始 commit 内容(流式下已有 token 泼出，**不可逆**)。
-- `COMPLETED`:`finish` 完成，响应已发完，连接关闭。
-- `CANCELLED`:调用方断连或内部错误。网关须 `job.cancelled` 通知面板，让操作者停手。
+- `PENDING`:已入队，连接已保持打开(流式已在发心跳)。
+- `RESPONDING`:操作者已提交至少一段内容(流式下该内容已发送给调用方，无法撤回)。
+- `FINISHING`:操作者已点"结束"，收尾正在进行——流式下 `Finish` 事件已入队，但最终 chunk 与
+  `[DONE]` 尚未冲刷完成；非流式下 future 已解出，但 JSON 尚未返回。可从 `PENDING` 或 `RESPONDING`
+  进入(允许操作者不发任何内容直接结束)。此状态下再来的 `append`/`tool_call`/`finish` 一律丢弃。
+- `COMPLETED`:响应已完整发送、连接关闭。**只能由请求处理器在实际冲刷完成后设置**，不是收到
+  `finish` 就设。
+- `CANCELLED`:调用方断连、超时或内部错误，可从 `PENDING`/`RESPONDING`/`FINISHING` 任一状态进入。
+  网关须发 `job.cancelled` 通知面板，让操作者停止响应。
+
+> 关键:`finish` 只把状态推进到 `FINISHING`，真正的 `COMPLETED` 由处理器在最后一个字节发出后才置。
+> 因此"`finish` 之后、冲刷完成之前发生断连"会落到 `FINISHING → CANCELLED`，状态合法，也不会误发完成通知。
 
 ### 2.3 JobRegistry
 
@@ -97,7 +105,7 @@ WS 面板消息按 `job_id` 路由到对应 Job 的 `events`/`result`。
 - 网关用 `config.api_keys`(key → 标签 的映射)校验:
   - 缺失 / 不匹配 → HTTP `401`，OpenAI 风格错误体(见 §3.7)。
   - 命中 → 把标签写入 `Job.caller`，面板展示"谁在调"。
-- v1 的 key 就是 config 里写死/mock 的，默认带一个开发用 key。**不做用量、配额、过期等任何额外逻辑。**
+- v1 的 key 就是 config 里硬编码/mock 的，默认带一个开发用 key。**不做用量、配额、过期等任何额外逻辑。**
 - 请求体用**宽松解析**:未知字段忽略，不因为客户端多塞字段而 422。
 - `model` 字段原样回填，不校验是否在 `model_names` 内(v1 宽松；按 model 路由是 roadmap 的事)。
 
@@ -182,7 +190,7 @@ data: {... "delta":{},"finish_reason":"stop" ...}        ← finish 收尾 chunk
 data: [DONE]
 ```
 
-**心跳**:在等待操作者期间，生成器每隔 `heartbeat_interval`(默认 12s)yield 一行 **SSE 注释** `: ping\n\n`。注释行不是 `data:`，客户端解析器会忽略，但字节到达可刷新读超时、吊住连接。
+**心跳**:在等待操作者期间，生成器每隔 `heartbeat_interval`(默认 12s)yield 一行 **SSE 注释** `: ping\n\n`。注释行不是 `data:`，客户端解析器会忽略，但字节到达可刷新读超时、维持连接。
 
 **工具调用的流式 delta**(操作者整体填好后，可一两个 chunk 发出，客户端按 `index` 累积):
 ```
@@ -202,7 +210,7 @@ data: {... "choices":[], "usage":{"prompt_tokens":..,"completion_tokens":..,"tot
 
 ### 3.5 usage(token 计数)伪造
 
-- 默认 config `usage_mode="heuristic"`:`tokens ≈ ceil(字符数 / 4)`，对中文可用更保守系数。够骗过大多数客户端。
+- 默认 config `usage_mode="heuristic"`:`tokens ≈ ceil(字符数 / 4)`，对中文可用更保守系数。足以满足大多数客户端。
 - 可选 `usage_mode="tiktoken"`:装了 `tiktoken` 才启用，更准。**不作为硬依赖**(CLAUDE.md 第 1 条)。
 - `prompt_tokens` 由 messages 估算，`completion_tokens` 由操作者输出估算。
 
@@ -227,7 +235,7 @@ v1 会主动产生这几类:
 | 请求体非法(非 JSON / 缺或空 `messages` / 缺 `model`) | `400` | `invalid_request_error` | `invalid_request` |
 | 非流式挂起超过 `nonstream_hold_timeout`，操作者仍未收尾 | `504` | `timeout` | `operator_timeout` |
 
-- **流式没有挂起超时**:靠心跳可无限吊住，是设计行为(见 §9)。504 只发生在非流式。
+- **流式没有挂起超时**:靠心跳可无限期保持连接，是设计行为(见 §9)。504 只发生在非流式。
 - 超时/出错时同样要走清理:置 `CANCELLED`、`job.cancelled` 通知面板、从注册表移除(见 §5.1)。
 - 其余路径(429 限流、500 等)的统一壳化是 operability roadmap，v1 不展开。
 
@@ -250,7 +258,7 @@ v1 会主动产生这几类:
 | type | 载荷 | 含义 |
 |---|---|---|
 | `job.new` | `{job_id, mode, caller, stream, model, messages, tools, tool_choice, params, created_at}` | 新请求到达，渲染它 |
-| `job.cancelled` | `{job_id, reason}` | 调用方断连/出错，操作者停手 |
+| `job.cancelled` | `{job_id, reason}` | 调用方断连/出错，操作者停止响应 |
 | `job.completed` | `{job_id}` | 该 job 已发完关闭(确认用) |
 | `sync.active` | `{jobs: [...job.new 载荷...]}` | 面板(重)连接时，重发当前所有活跃 job |
 | `panel.notice` | `{job_id?, message}` | 面板指令被忽略时的提示(对已结束/未知 job 发指令、消息格式不对等) |
@@ -261,20 +269,23 @@ v1 会主动产生这几类:
 |---|---|---|
 | `job.append` | `{job_id, text}` | commit 一段文本。流式:推 content delta；非流式:仅缓冲 |
 | `job.tool_call` | `{job_id, name, arguments}` | commit 一个工具调用。`arguments` 为**对象**，网关负责 `json.dumps` 成字符串 |
-| `job.finish` | `{job_id, finish_reason?}` | 收尾。流式:发收尾 chunk+usage(若需)+[DONE] 并关闭；非流式:组装 JSON 解出 future |
+| `job.finish` | `{job_id, finish_reason?}` | 收尾信号。把状态推进到 `FINISHING`；流式:投递 `Finish` 事件给生成器；非流式:解出 future。实际冲刷、关闭与置 `COMPLETED` 由请求处理器完成(见 §5.1) |
 
-**统一缓冲原则**:无论流式与否，`job.append`/`job.tool_call` 都把内容写进 `Job.content_parts`/`Job.tool_calls`；区别仅在流式会**额外**立即把该片段塞进 `events` 队列实时下发。`job.finish` 时:
+**统一缓冲原则**:无论流式与否，`job.append`/`job.tool_call` 都把内容写进 `Job.content_parts`/`Job.tool_calls`；区别仅在流式会**额外**立即把该片段放入 `events` 队列实时下发。`job.finish` 时:
 - 流式:向 `events` 投递 `Finish(finish_reason)` 事件；生成器据累积内容算 usage、发收尾。
 - 非流式:用 `content_parts`+`tool_calls` 组装 §3.3 的 JSON，`result.set_result(...)`。
+
+两种模式下，置 `COMPLETED`、广播 `job.completed`、从注册表移除，都由请求处理器在收尾完成后执行，
+不在面板消息处理中执行(见 §5.1)。
 
 > 草稿(未发送文本)**只存在于浏览器**，永不发给网关。网关只见已 commit 的片段 →
 > 天然保证"发送不可逆"且网关侧逻辑极简。
 
 **面板消息的健壮性(必须实现，网关侧防御兜底，不依赖前端自觉)**:
-- **目标 job 不存在 / 已 `COMPLETED` / 已 `CANCELLED`**:`job.append`/`job.tool_call`/`job.finish`
-  一律**丢弃(no-op)**，回一条 `panel.notice` 告知，不报错、不崩。
-- **重复 `finish`**:第一条生效并转 `COMPLETED`，其后的 finish 按上条丢弃。
-- **`finish` 后再来的 `append`/`tool_call`**:同样丢弃。
+- **目标 job 不存在 / 已处于 `FINISHING`/`COMPLETED`/`CANCELLED`**:`job.append`/`job.tool_call`/`job.finish`
+  一律**丢弃(no-op)**，回一条 `panel.notice` 告知，不报错、不中断。
+- **重复 `finish`**:第一条把 job 推进到 `FINISHING` 并生效，其后的 finish 按上条丢弃。
+- **`finish` 后再来的 `append`/`tool_call`**:job 已在 `FINISHING` 或终态，按上条丢弃。
 - WS 消息字段缺失/类型不对:忽略该条 + `panel.notice`，**不断开整条 WS 连接**。
 - 面板 UI 应在 `job.completed`/`job.cancelled` 后禁用该 job 的所有控件——但这只是体验，正确性由网关丢弃保证。
 
@@ -316,7 +327,9 @@ async def stream_job(job):
             yield "data: [DONE]\n\n"; break
         else:
             yield sse(delta_chunk(ev))               # content / tool_call delta
-    registry.remove(job.id)
+    mark_completed(job)                              # 终态在此设，不在 finish 消息处设
+    await panel.broadcast(job_completed_msg(job))
+    registry.remove(job.id)                          # 唯一移除点，见 §5.1
 ```
 
 **断连检测**:`StreamingResponse` 生成器被取消(客户端断开)时，捕获 `asyncio.CancelledError` →
@@ -331,12 +344,15 @@ asyncio 单线程协作式调度，竞态只发生在 await 点的交错。据�
 
 - **注册表移除只有一个 owner**:请求处理器(流式生成器的收尾 / 非流式的 `finally`)是**唯一**
   从 `JobRegistry` 删除 Job 的地方。面板的 `job.finish` 只负责"投递收尾事件 / 解 future"，**绝不删除**。
+- **`COMPLETED` 也只由请求处理器设**:在最后一个字节发出后(流式 `[DONE]` 已 yield / 非流式 JSON 已返回)
+  才置 `COMPLETED` 并广播 `job.completed`。面板的 `job.finish` 只把状态推进到 `FINISHING`。
+  这样 `finish` 之后、冲刷完成之前的断连会走 `FINISHING → CANCELLED`，不会误判为完成。
 - **终态幂等**:任何状态转移前先检查是否已是终态(`COMPLETED`/`CANCELLED`)，是则直接 no-op。
   "检查 + 置状态"之间**不得插入 await**，以此保证原子。
 - **断连竞态**:客户端断开 → 生成器/处理器置 `CANCELLED`、通知面板、移除。若此刻有面板消息并发
-  到达同一 job，按 §4.2 它会发现 job 处于终态/已移除 → 丢弃。两条路径都安全。
-- **强制测试点**(写进 `tests/`):发送途中客户端断连、重复 finish、finish 后再 append、
-  非流式超时与正常收尾抢跑。
+  到达同一 job，按 §4.2 它会发现 job 处于 `FINISHING`/终态/已移除 → 丢弃。两条路径都安全。
+- **强制测试点**(写进 `tests/`):发送途中客户端断连、`finish` 之后 `[DONE]` 之前断连
+  (应判 `CANCELLED` 而非 `COMPLETED`)、重复 finish、finish 后再 append、非流式超时与正常收尾抢跑。
 
 ### 5.2 多面板连接
 
@@ -376,13 +392,13 @@ v1 目标是单操作者，但允许多个面板(多标签)同时连 `/panel/ws`
 
 ### 6.3 响应构造区
 
-- **已发送区**:每次"发送"后，该段文本移入此区，**锁定变灰不可改**(体现不可逆)。流式下此时 token 已泼出。
+- **已发送区**:每次"发送"后，该段文本移入此区，**锁定变灰不可改**(体现不可逆)。流式下该段此时已发送给调用方，无法撤回。
 - **草稿区**:自由编辑。点"发送" → `job.append{text}`，文本转入已发送区，草稿清空。
 - **+工具调用**:选定 `tools` 里某个 function 后填参，提交为 `job.tool_call{name, arguments(对象)}`。
   **v1 表单范围(刻意收窄，控制前端工作量)**:
   - **必有**:一个 `arguments` 原始 JSON 编辑框，按所选 function 的 schema 预填**骨架**(required 键给空值)；
     提交前做 JSON 合法性校验(可选再按 schema 校验)。
-  - **可选(锦上添花)**:为顶层**标量**属性(string/number/boolean/enum)渲染扁平输入框。
+  - **可选增强**:为顶层**标量**属性(string/number/boolean/enum)渲染扁平输入框。
   - **不做**:嵌套对象、数组、oneOf/anyOf 的递归表单生成——这类一律走原始 JSON 框。
   - 填参越痛苦(尤其被迫手敲嵌套 JSON)，越说明"该工具对模型不友好"——这正是预留的信号方向，v1 不量化。
 - **结束**:下拉可选 `finish_reason`(默认按 §3.6 自动)；点击 → `job.finish` → 该 job 关闭。
@@ -427,13 +443,13 @@ pyproject.toml           # 依赖: fastapi, uvicorn[standard]; 可选: tiktoken
 README.md
 ```
 
-**光谱预留缝(只留缝，不实现)**:
+**为光谱预留的扩展点(只预留，不实现)**:
 - `Job.mode` 字段已在；`core` 中"响应来源"逻辑集中在生成器/future 这一处，保持**单点可替换**，
-  不把"操作者驱动"写死进路由。将来 observe/edit 模式只换响应来源，不动骨架。
-- `gateway/protocol.py` 是 Anthropic 适配缝。
+  不把"操作者驱动"固定写入路由。将来 observe/edit 模式只替换响应来源，不改动骨架。
+- `gateway/protocol.py` 是 Anthropic 协议的适配接口。
 - **v1 直接存 OpenAI 形态的 `messages`/`tool_calls` 即可**，不预先抽象成"协议无关模型"
-  (CLAUDE.md 第 1 条)。Anthropic 落地时由其 Adapter 负责归一化，那次重构限定在该阶段、不在 v1 提前买单。
-- 这些缝的填充设计在 `docs/roadmap/`，**实现 v1 时不需要读**。
+  (CLAUDE.md 第 1 条)。Anthropic 落地时由其 Adapter 负责归一化，那次重构限定在该阶段、不在 v1 提前承担。
+- 这些扩展点的具体设计在 `docs/roadmap/`，**实现 v1 时不需要读**。
 
 ---
 
@@ -445,7 +461,7 @@ README.md
 | `heartbeat_interval` | `12` (秒) | 流式心跳间隔 |
 | `nonstream_hold_timeout` | `300` (秒) | 非流式挂起上限(真天花板是客户端自己的超时) |
 | `usage_mode` | `"heuristic"` | `heuristic` \| `tiktoken` |
-| `api_keys` | `{"sk-haas-dev": "dev"}` | key → 标签 映射(v1 写死/mock)；命中标签写入 `Job.caller` |
+| `api_keys` | `{"sk-haas-dev": "dev"}` | key → 标签 映射(v1 硬编码/mock)；命中标签写入 `Job.caller` |
 | `model_names` | `["haas-1"]` | `/v1/models` 返回的列表 |
 
 ---
@@ -465,7 +481,7 @@ README.md
 
 > 验证统一用官方 `openai` Python SDK，`base_url=http://localhost:8000/v1`、`api_key="sk-haas-dev"`，作为权威客户端。
 
-1. **骨架打通线协议**:FastAPI + 鉴权 + `/v1/models` + 非流式 `/v1/chat/completions` 返回**写死的**
+1. **骨架打通线协议**:FastAPI + 鉴权 + `/v1/models` + 非流式 `/v1/chat/completions` 返回**硬编码的**
    助手回复(无人参与)。用 SDK 跑通，证明请求/响应 schema 与鉴权被客户端接受。
 2. **非流式手动闭环**:接入 JobRegistry + WS + 极简面板。请求 → 面板渲染 → 操作者提交 → JSON 返回。
    用 `stream=false` 的简单 agent 验证。
