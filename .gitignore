@@ -1,0 +1,15 @@
+# editor swap / backup files
+*.swp
+*.swo
+*~
+.*.swp
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# os
+.DS_Store

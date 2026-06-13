@@ -1,0 +1,399 @@
+# HaaS MVP 设计文档
+
+> 本文是实现基线。实现者(Codex)应据此开工；遇到与本文冲突或本文未覆盖的情况，
+> 按 `CLAUDE.md` 第 3 条:**暴露问题、提问，不要想当然**。
+>
+> 范围:仅 **OpenAI 兼容协议** + **完全手动模式**。其余模式/协议只留代码缝，不实现。
+
+---
+
+## 1. 系统总览
+
+```
+                 HTTP (OpenAI 兼容)                 WebSocket
+   调用方 ───────────────────────────► 网关 ◄───────────────────► Web 面板(操作者)
+ (agent/SDK)   POST /v1/chat/completions   │  │                     渲染上下文/打字/填工具
+                                           │  │
+                                     ┌─────┘  └─────┐
+                                  会话注册表      响应序列化器
+                                 (内存/asyncio)   (→SSE chunk / JSON)
+```
+
+数据流(流式请求为例):
+1. 调用方发请求 → 网关解析为内部 `Job`，入注册表。
+2. 网关**立即**回 `200 + text/event-stream`，开始发心跳吊住连接；同时通过 WS 把 `job.new` 推给面板。
+3. 操作者阅读完整上下文，在草稿区打字。点"发送" → 面板发 `job.append` → 网关把这段伪造成 SSE content delta 推给调用方。可重复。
+4. (可选)操作者填工具调用 → `job.tool_call` → 网关发 tool_call delta。
+5. 操作者点"结束" → `job.finish` → 网关发带 `finish_reason` 的收尾 chunk + `[DONE]`，关闭连接。
+
+非流式请求:第 2 步不发心跳(响应体无法插心跳，见 §9 已知限制)，网关 **挂起请求处理器** 等待；第 3–5 步操作者的输入只在网关侧缓冲，`job.finish` 时一次性组装 JSON 返回。
+
+---
+
+## 2. 核心数据模型
+
+### 2.1 Job(会话/任务)
+
+一个 Job 对应一个**正在挂起、等待人响应的 HTTP 请求**。生命周期与该 HTTP 连接绑定。
+
+```python
+@dataclass
+class Job:
+    id: str                 # "chatcmpl-" + 随机；既是内部 id 也是响应 id
+    mode: str               # "manual"(v1 仅此) | "observe" | "edit"  —— 光谱预留字段
+    stream: bool            # 调用方是否请求 stream=true
+    model: str              # 调用方请求的 model 名，原样回填
+    messages: list[dict]    # 原始 messages 数组(透传渲染)
+    tools: list[dict] | None
+    tool_choice: Any        # "auto"|"none"|"required"|{...}|None
+    params: dict            # 其余采样参数(temperature/max_tokens/...)，记录但不强制使用
+    include_usage: bool     # stream_options.include_usage
+    created_at: int         # unix 秒
+    state: JobState
+
+    # —— 操作者构造响应的缓冲区(两种模式共用) ——
+    content_parts: list[str]        # 已 commit 的文本片段，按序拼接
+    tool_calls: list[dict]          # 已 commit 的工具调用(OpenAI 格式)
+    finish_reason: str | None       # 收尾时确定
+
+    # —— 异步通道 ——
+    events: asyncio.Queue   # 流式:网关 SSE 生成器从这里取事件
+    result: asyncio.Future  # 非流式:处理器 await 这个 future 拿最终 JSON
+```
+
+### 2.2 JobState 状态机
+
+```
+ PENDING ──(操作者打开)──► CLAIMED ──(首次 append/tool_call)──► RESPONDING ──(finish)──► COMPLETED
+    │                         │                                      │
+    └──────────────── CANCELLED (调用方断连 / 出错) ◄────────────────┘
+```
+
+- `PENDING`:已入队，连接已挂起(流式已在发心跳)。
+- `CLAIMED`:操作者在面板打开了它(可选状态，为将来多操作者/observe 模式预留；v1 单操作者可直接跳过到 RESPONDING)。
+- `RESPONDING`:已开始 commit 内容(流式下已有 token 泼出，**不可逆**)。
+- `COMPLETED`:`finish` 完成，响应已发完，连接关闭。
+- `CANCELLED`:调用方断连或内部错误。网关须 `job.cancelled` 通知面板,让操作者停手。
+
+### 2.3 JobRegistry
+
+内存 `dict[str, Job]`。提供 `create / get / remove / list_active`。无持久化(v1)。
+WS 面板消息按 `job_id` 路由到对应 Job 的 `events`/`result`。
+
+---
+
+## 3. 对外线协议:OpenAI 兼容
+
+### 3.1 端点
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/v1/chat/completions` | 主端点。`stream` 真/假都支持 |
+| `GET`  | `/v1/models` | 返回固定模型列表(很多 agent 框架会先探活/校验) |
+
+- `Authorization: Bearer ...` 头:v1 **接收但忽略**。预留 config 开关 `require_api_key`(默认 false)。
+- 请求体用**宽松解析**:未知字段忽略，不因为客户端多塞字段而 422。
+
+### 3.2 请求体(我们消费的字段)
+
+```jsonc
+{
+  "model": "haas-1",
+  "messages": [
+    {"role": "system", "content": "You are ..."},
+    {"role": "user", "content": "..."},                     // content 可为 string
+    {"role": "user", "content": [                            // 也可为多模态数组
+        {"type": "text", "text": "看这张图"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
+    ]},
+    {"role": "assistant", "content": null,                   // 工具调用轮:content 可为 null
+     "tool_calls": [{"id":"call_1","type":"function",
+                     "function":{"name":"get_weather","arguments":"{\"city\":\"SH\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "晴 25°C"}
+  ],
+  "tools": [{"type":"function","function":{
+      "name":"get_weather","description":"...","parameters":{ /* JSON Schema */ }}}],
+  "tool_choice": "auto",                 // "none"|"auto"|"required"|{"type":"function","function":{"name":"x"}}
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "temperature": 0.7, "max_tokens": 1024 // 其余参数记入 params，仅展示给操作者，不强制
+}
+```
+
+实现注意:
+- `content` 既可能是 string 也可能是 part 数组，渲染层必须两者都处理(见 §6.2)。
+- `n>1`、`logprobs`、`response_format` 等:v1 **不支持**，始终返回单 choice；收到 `n>1` 仅记录、按 1 处理(或在面板提示)。
+- 旧版 `functions`/`function_call`:不支持，忽略。
+
+### 3.3 非流式响应
+
+```jsonc
+{
+  "id": "chatcmpl-abc123",
+  "object": "chat.completion",
+  "created": 1750000000,
+  "model": "haas-1",                       // 原样回填请求的 model
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": "拼接后的全部文本，或 null(纯工具调用时)",
+      "tool_calls": [ /* 可选，见下 */ ]
+    },
+    "finish_reason": "stop"                 // 见 §3.6
+  }],
+  "usage": {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168}
+}
+```
+
+工具调用存在时 `message.tool_calls`:
+```jsonc
+"tool_calls": [{
+  "id": "call_<rand>",
+  "type": "function",
+  "function": {"name": "get_weather", "arguments": "{\"city\":\"Shanghai\"}"}  // arguments 是 JSON 字符串
+}]
+```
+> `arguments` **必须是字符串化的 JSON**，不是对象。面板里操作者填的是对象/表单，序列化器负责 `json.dumps`。
+
+### 3.4 流式响应(SSE)
+
+`Content-Type: text/event-stream`。每个事件一行 `data: {json}\n\n`，最后以 `data: [DONE]\n\n` 收尾。
+
+每个 chunk 形如:
+```jsonc
+{"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1750000000,
+ "model":"haas-1","choices":[{"index":0,"delta":{...},"finish_reason":null}]}
+```
+
+典型序列(纯文本回复):
+```
+data: {... "delta":{"role":"assistant"} ...}            ← 首 chunk，开角色(可同时带首段 content)
+data: {... "delta":{"content":"操作者发送的第一段"} ...}   ← 每次 job.append 一个 chunk
+data: {... "delta":{"content":"第二段"} ...}
+data: {... "delta":{},"finish_reason":"stop" ...}        ← finish 收尾 chunk
+data: [DONE]
+```
+
+**心跳**:在等待操作者期间，生成器每隔 `heartbeat_interval`(默认 12s)yield 一行 **SSE 注释** `: ping\n\n`。注释行不是 `data:`，客户端解析器会忽略，但字节到达可刷新读超时、吊住连接。
+
+**工具调用的流式 delta**(操作者整体填好后，可一两个 chunk 发出，客户端按 `index` 累积):
+```
+data: {... "delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function",
+        "function":{"name":"get_weather","arguments":""}}]} ...}
+data: {... "delta":{"tool_calls":[{"index":0,
+        "function":{"arguments":"{\"city\":\"SH\"}"}}]} ...}
+data: {... "delta":{},"finish_reason":"tool_calls" ...}
+data: [DONE]
+```
+
+**usage(流式)**:仅当请求带 `stream_options.include_usage=true` 时，在 finish chunk 之后、`[DONE]` 之前，多发一个 `choices:[]` 且带 `usage` 的 chunk:
+```
+data: {... "choices":[], "usage":{"prompt_tokens":..,"completion_tokens":..,"total_tokens":..}}
+```
+未带该选项则流式不发 usage。
+
+### 3.5 usage(token 计数)伪造
+
+- 默认 config `usage_mode="heuristic"`:`tokens ≈ ceil(字符数 / 4)`，对中文可用更保守系数。够骗过大多数客户端。
+- 可选 `usage_mode="tiktoken"`:装了 `tiktoken` 才启用，更准。**不作为硬依赖**(CLAUDE.md 第 1 条)。
+- `prompt_tokens` 由 messages 估算，`completion_tokens` 由操作者输出估算。
+
+### 3.6 finish_reason 规则
+
+- 有 `tool_calls` → `"tool_calls"`。
+- 否则 → `"stop"`。
+- 面板允许操作者手动覆盖(如模拟 `"length"`)，但默认按上述自动判定。
+
+---
+
+## 4. 网关 ↔ 面板协议(WebSocket)
+
+单一 WS 端点 `/panel/ws`。JSON 消息，统一 `{"type": "...", ...}`。
+
+### 4.1 网关 → 面板
+
+| type | 载荷 | 含义 |
+|---|---|---|
+| `job.new` | `{job_id, mode, stream, model, messages, tools, tool_choice, params, created_at}` | 新请求到达，渲染它 |
+| `job.cancelled` | `{job_id, reason}` | 调用方断连/出错，操作者停手 |
+| `job.completed` | `{job_id}` | 该 job 已发完关闭(确认用) |
+| `sync.active` | `{jobs: [...job.new 载荷...]}` | 面板(重)连接时，重发当前所有活跃 job |
+
+### 4.2 面板 → 网关
+
+| type | 载荷 | 行为 |
+|---|---|---|
+| `job.claim` | `{job_id}` | 标记操作者已打开(PENDING→CLAIMED)。v1 可选 |
+| `job.append` | `{job_id, text}` | commit 一段文本。流式:推 content delta；非流式:仅缓冲 |
+| `job.tool_call` | `{job_id, name, arguments}` | commit 一个工具调用。`arguments` 为**对象**，网关负责 `json.dumps` 成字符串 |
+| `job.finish` | `{job_id, finish_reason?}` | 收尾。流式:发收尾 chunk+usage(若需)+[DONE] 并关闭；非流式:组装 JSON 解出 future |
+
+**统一缓冲原则**:无论流式与否，`job.append`/`job.tool_call` 都把内容写进 `Job.content_parts`/`Job.tool_calls`;区别仅在流式会**额外**立即把该片段塞进 `events` 队列实时下发。`job.finish` 时:
+- 流式:向 `events` 投递 `Finish(finish_reason)` 事件；生成器据累积内容算 usage、发收尾。
+- 非流式:用 `content_parts`+`tool_calls` 组装 §3.3 的 JSON，`result.set_result(...)`。
+
+> 草稿(未发送文本)**只存在于浏览器**，永不发给网关。网关只见已 commit 的片段 →
+> 天然保证"发送不可逆"且网关侧逻辑极简。
+
+---
+
+## 5. 网关内部:异步与并发
+
+- 单操作者，多并发挂起连接。asyncio 天然支持大量挂起连接，无需线程池。
+
+**流式请求处理器**(伪码):
+```python
+@router.post("/v1/chat/completions")
+async def chat(req: Request):
+    job = registry.create(parse(await req.json()))
+    await panel.broadcast(job_new_msg(job))
+    if job.stream:
+        return StreamingResponse(stream_job(job), media_type="text/event-stream")
+    else:
+        try:
+            return await asyncio.wait_for(job.result, timeout=NONSTREAM_HOLD_TIMEOUT)
+        finally:
+            registry.remove(job.id)
+
+async def stream_job(job):
+    yield sse(first_chunk(job))                      # delta:{role:"assistant"}
+    while True:
+        try:
+            ev = await asyncio.wait_for(job.events.get(), timeout=HEARTBEAT)
+        except asyncio.TimeoutError:
+            yield ": ping\n\n"; continue             # 心跳
+        if isinstance(ev, Finish):
+            yield sse(finish_chunk(job, ev.reason))
+            if job.include_usage: yield sse(usage_chunk(job))
+            yield "data: [DONE]\n\n"; break
+        else:
+            yield sse(delta_chunk(ev))               # content / tool_call delta
+    registry.remove(job.id)
+```
+
+**断连检测**:`StreamingResponse` 生成器被取消(客户端断开)时，捕获 `asyncio.CancelledError` →
+置 `CANCELLED` → `panel.broadcast(job.cancelled)`。非流式用 `request.is_disconnected()` 或
+future 超时同样处理。
+
+**心跳间隔** `HEARTBEAT` 默认 12s(远小于常见 30–60s 读超时)，可配置。
+
+---
+
+## 6. Web 面板 UX
+
+### 6.1 布局
+
+```
+┌──────────────┬──────────────────────────────────────────────┐
+│ 队列(左)      │ 上下文渲染(中上)                                │
+│ ─ job A 🔴流  │  system / user / assistant / tool 各消息卡片     │
+│ ─ job B  非流 │  tools schema 折叠区  ·  tool_choice 提示        │
+│   (等待 12s..) │ ─────────────────────────────────────────────  │
+│              │ 响应构造区(中下)                                 │
+│              │  [已发送(锁定/灰)] [草稿(可编辑)]                  │
+│              │  [发送] [+工具调用] [结束▼(选 finish_reason)]      │
+└──────────────┴──────────────────────────────────────────────┘
+```
+
+### 6.2 上下文渲染要点
+
+- 这是项目"可观测"价值的核心——**忠实、完整**地展示模型看到的一切:
+  - 每条 message 按 role 显示;`content` 为 string 直接显示，为 part 数组则文本部分渲染文本、`image_url` 部分渲染 `<img>`。
+  - `assistant.tool_calls` 渲染为"模型上一轮发起的调用";`role:"tool"` 消息按 `tool_call_id` 关联展示为工具返回。
+  - `tools` 区:把每个 function 的 name/description/parameters(JSON Schema)折叠展示。
+  - `tool_choice` 显著提示:`required` → "客户端要求必须调用工具";指定函数 → "客户端强制调用 X"。(仅提示，不强制，操作者自行决定。)
+  - 超长内容可折叠;system prompt 默认折叠但一键展开。
+
+### 6.3 响应构造区
+
+- **已发送区**:每次"发送"后，该段文本移入此区，**锁定变灰不可改**(体现不可逆)。流式下此时 token 已泼出。
+- **草稿区**:自由编辑。点"发送" → `job.append{text}`，文本转入已发送区，草稿清空。
+- **+工具调用**:弹出表单,依据 `tools` 里选定 function 的 JSON Schema **动态生成字段**;操作者填参 → `job.tool_call{name, arguments(对象)}`。填参的繁琐程度即"该工具对模型是否友好"的体感信号(方向预留，不量化)。
+- **结束**:下拉可选 `finish_reason`(默认按 §3.6 自动);点击 → `job.finish` → 该 job 关闭。
+- 非流式 job 视觉上标注"非流式·客户端在等待,尽快回",提醒操作者抢超时窗口。
+
+### 6.4 面板技术栈
+
+- 极简:单页 + 原生 JS(或轻量如 Alpine/htmlless)，一个 WS 连接。**不上重型前端框架**(CLAUDE.md 第 1 条)。
+- 静态文件由 FastAPI `StaticFiles` 托管。
+
+---
+
+## 7. 模块与文件结构
+
+```
+haas/
+  __init__.py
+  app.py                 # FastAPI 实例、路由挂载、StaticFiles、启动装配
+  config.py              # Settings: host/port, heartbeat, nonstream_hold_timeout,
+                         #           usage_mode, require_api_key, model_names
+  gateway/
+    openai_routes.py     # POST /v1/chat/completions, GET /v1/models
+    schemas.py           # 宽松 pydantic 请求模型
+    serializer.py        # first/delta/finish/usage chunk 构造, 非流式 JSON 组装, id/usage 伪造
+    protocol.py          # 【缝】Adapter 抽象基类，v1 只有 OpenAIAdapter；Anthropic 后续
+  core/
+    jobs.py              # Job, JobState, JobRegistry, 事件类型(ContentDelta/ToolCallDelta/Finish)
+    tokens.py            # usage 估算(heuristic / 可选 tiktoken)
+  panel/
+    ws.py                # WS 端点 /panel/ws，面板消息路由到 Job，断连/重连 sync.active
+    messages.py          # WS 消息 schema(双向)
+  web/
+    index.html
+    app.js
+    style.css
+tests/
+  test_serializer.py     # chunk 格式/finish_reason/usage 正确性
+  test_jobs.py           # 状态机、缓冲、组装
+  test_e2e_openai.py     # 用 openai SDK 打本地端点跑通(可标记为集成测试)
+pyproject.toml           # 依赖: fastapi, uvicorn[standard]; 可选: tiktoken
+README.md
+```
+
+**光谱预留缝(只留缝，不实现)**:
+- `Job.mode` 字段已在;`core` 中"响应来源"逻辑集中在生成器/future 这一处。
+- 将来 `observe`/`edit` 模式 = 换一个"响应来源":observe 由上游真模型驱动并 tee 到面板，
+  edit 在 tee 基础上允许操作者拦改。**v1 不写这两条分支**，但保证响应来源是单点可替换的，
+  不把"操作者驱动"写死进路由。
+
+---
+
+## 8. 配置项(config.py)
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `host` / `port` | `0.0.0.0` / `8000` | 监听 |
+| `heartbeat_interval` | `12` (秒) | 流式心跳间隔 |
+| `nonstream_hold_timeout` | `300` (秒) | 非流式挂起上限(受客户端超时实际制约) |
+| `usage_mode` | `"heuristic"` | `heuristic` \| `tiktoken` |
+| `require_api_key` | `false` | true 时校验 Authorization(v1 不实现校验逻辑，仅留位) |
+| `model_names` | `["haas-1"]` | `/v1/models` 返回 & 允许的 model |
+
+---
+
+## 9. 已知限制
+
+- **非流式无法靠心跳保活**:`stream=false` 的响应体一次性返回，中途无处插心跳。`nonstream_hold_timeout`
+  只是我方上限，真正的天花板是**调用方自己的总超时**。策略是"尽量接住":收下、渲染、让操作者抢答；
+  人比超时慢就是会失败，这是协议层的根本矛盾，非 bug。
+- **吞吐量极低**:单人串行响应，多请求排队。这是 HaaS 的本质属性。
+- v1 无鉴权、无持久化、不支持 `n>1`/`logprobs`/`response_format`/旧版 functions。
+
+---
+
+## 10. 构建顺序(里程碑，每步都能用"一个简单 agent"验证)
+
+> 验证统一用官方 `openai` Python SDK,`base_url=http://localhost:8000/v1`,作为权威客户端。
+
+1. **骨架打通线协议**:FastAPI + `/v1/models` + 非流式 `/v1/chat/completions` 返回**写死的**
+   助手回复(无人参与)。用 SDK 跑通,证明请求/响应 schema 被客户端接受。
+2. **非流式手动闭环**:接入 JobRegistry + WS + 极简面板。请求 → 面板渲染 → 操作者提交 → JSON 返回。
+   用 `stream=false` 的简单 agent 验证。
+3. **流式 + 心跳 + 增量 flush**:SSE 生成器、心跳、`append`/`finish`。用 `stream=true` agent 验证;
+   重点测心跳能否扛住客户端读超时、断连能否通知面板。
+4. **工具调用**:渲染 `tools`、工具调用表单、发 tool_call delta/JSON。用带一个工具的 agent 验证
+   **完整往返**(模型发起调用 → 客户端执行 → 把 tool 结果回灌 → 下一轮)。
+5. **打磨**:断连处理、面板重连 `sync.active`、多模态渲染、usage 模式、finish_reason 覆盖。
+
+每个里程碑独立可测、可演示。先做 1–2 拿到"人当模型"的最小可用闭环,再上流式与工具。
