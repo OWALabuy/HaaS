@@ -22,5 +22,6 @@ v1 先做 OpenAI 兼容(生态最广、最方便接 agent 调试)。Anthropic �
 
 - `gateway/protocol.py` 的 Adapter 抽象基类(v1 已留)。新增 `AnthropicAdapter`:
   负责"请求 → 内部 Job"解析 与 "内部缓冲 → Anthropic 线协议(流式/非流式)"序列化。
-- **内部 Job 模型保持协议无关**:面板、JobRegistry、响应来源都不感知是 OpenAI 还是 Anthropic，
-  差异全收敛在 Adapter 里。v1 设计 Job 时就别渗入 OpenAI 专有字段语义。
+- **归一化时机**:v1 为简单起见，Job 直接持有 OpenAI 形态的 `messages`/`tool_calls`(见 `../v1/spec.md` §7)。
+  引入 Anthropic 时，再把内部表示抽成**协议无关模型**、由各 Adapter 负责双向转换——届时面板、
+  JobRegistry、响应来源只认内部模型。这次抽象限定在本阶段做，**不要求 v1 提前买单**。

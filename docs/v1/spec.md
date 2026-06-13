@@ -212,13 +212,32 @@ data: {... "choices":[], "usage":{"prompt_tokens":..,"completion_tokens":..,"tot
 - 否则 → `"stop"`。
 - 面板允许操作者手动覆盖(如模拟 `"length"`)，但默认按上述自动判定。
 
-### 3.7 错误体(v1 仅鉴权用到)
+### 3.7 错误体(对外 HTTP)
 
-v1 只有鉴权这一处主动报错，必须用 OpenAI 风格的壳(SDK 据此解析):
+所有对外错误统一用 OpenAI 风格的壳(SDK 据此解析):
 ```jsonc
-{"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+{"error": {"message": "...", "type": "...", "code": "..."}}
 ```
-HTTP 状态 `401`。其余错误的统一壳化是 roadmap(operability)的事，v1 不展开。
+
+v1 会主动产生这几类:
+
+| 触发 | HTTP | type | code |
+|---|---|---|---|
+| 缺/错 `Authorization` key | `401` | `invalid_request_error` | `invalid_api_key` |
+| 请求体非法(非 JSON / 缺或空 `messages` / 缺 `model`) | `400` | `invalid_request_error` | `invalid_request` |
+| 非流式挂起超过 `nonstream_hold_timeout`，操作者仍未收尾 | `504` | `timeout` | `operator_timeout` |
+
+- **流式没有挂起超时**:靠心跳可无限吊住，是设计行为(见 §9)。504 只发生在非流式。
+- 超时/出错时同样要走清理:置 `CANCELLED`、`job.cancelled` 通知面板、从注册表移除(见 §5.1)。
+- 其余路径(429 限流、500 等)的统一壳化是 operability roadmap，v1 不展开。
+
+**请求体底线校验**(不通过即 400，只查"能不能进入会话"，不深挖 schema):
+- body 是合法 JSON 对象。
+- `model` 为非空字符串(不校验是否在 `model_names` 内)。
+- `messages` 为非空数组。
+- 其余字段一律宽松:类型不对/缺失的可选字段取默认或忽略，不报错。
+
+> 面板侧的异常(重复 finish、完成后 append、未知 job 等)不是 HTTP 错误，见 §4.2。
 
 ---
 
@@ -234,6 +253,7 @@ HTTP 状态 `401`。其余错误的统一壳化是 roadmap(operability)的事，
 | `job.cancelled` | `{job_id, reason}` | 调用方断连/出错，操作者停手 |
 | `job.completed` | `{job_id}` | 该 job 已发完关闭(确认用) |
 | `sync.active` | `{jobs: [...job.new 载荷...]}` | 面板(重)连接时，重发当前所有活跃 job |
+| `panel.notice` | `{job_id?, message}` | 面板指令被忽略时的提示(对已结束/未知 job 发指令、消息格式不对等) |
 
 ### 4.2 面板 → 网关
 
@@ -249,6 +269,14 @@ HTTP 状态 `401`。其余错误的统一壳化是 roadmap(operability)的事，
 
 > 草稿(未发送文本)**只存在于浏览器**，永不发给网关。网关只见已 commit 的片段 →
 > 天然保证"发送不可逆"且网关侧逻辑极简。
+
+**面板消息的健壮性(必须实现，网关侧防御兜底，不依赖前端自觉)**:
+- **目标 job 不存在 / 已 `COMPLETED` / 已 `CANCELLED`**:`job.append`/`job.tool_call`/`job.finish`
+  一律**丢弃(no-op)**，回一条 `panel.notice` 告知，不报错、不崩。
+- **重复 `finish`**:第一条生效并转 `COMPLETED`，其后的 finish 按上条丢弃。
+- **`finish` 后再来的 `append`/`tool_call`**:同样丢弃。
+- WS 消息字段缺失/类型不对:忽略该条 + `panel.notice`，**不断开整条 WS 连接**。
+- 面板 UI 应在 `job.completed`/`job.cancelled` 后禁用该 job 的所有控件——但这只是体验，正确性由网关丢弃保证。
 
 ---
 
@@ -268,8 +296,12 @@ async def chat(req: Request):
     else:
         try:
             return await asyncio.wait_for(job.result, timeout=NONSTREAM_HOLD_TIMEOUT)
+        except asyncio.TimeoutError:
+            mark_cancelled(job, "timeout")
+            await panel.broadcast(job_cancelled_msg(job, "timeout"))
+            return error_response(504, "operator_timeout", ...)   # §3.7
         finally:
-            registry.remove(job.id)
+            registry.remove(job.id)                               # 唯一移除点，见 §5.1
 
 async def stream_job(job):
     yield sse(first_chunk(job))                      # delta:{role:"assistant"}
@@ -292,6 +324,27 @@ async def stream_job(job):
 future 超时同样处理。
 
 **心跳间隔** `HEARTBEAT` 默认 12s(远小于常见 30–60s 读超时)，可配置。
+
+### 5.1 生命周期所有权与竞态规则(必须遵守)
+
+asyncio 单线程协作式调度，竞态只发生在 await 点的交错。据此定死:
+
+- **注册表移除只有一个 owner**:请求处理器(流式生成器的收尾 / 非流式的 `finally`)是**唯一**
+  从 `JobRegistry` 删除 Job 的地方。面板的 `job.finish` 只负责"投递收尾事件 / 解 future"，**绝不删除**。
+- **终态幂等**:任何状态转移前先检查是否已是终态(`COMPLETED`/`CANCELLED`)，是则直接 no-op。
+  "检查 + 置状态"之间**不得插入 await**，以此保证原子。
+- **断连竞态**:客户端断开 → 生成器/处理器置 `CANCELLED`、通知面板、移除。若此刻有面板消息并发
+  到达同一 job，按 §4.2 它会发现 job 处于终态/已移除 → 丢弃。两条路径都安全。
+- **强制测试点**(写进 `tests/`):发送途中客户端断连、重复 finish、finish 后再 append、
+  非流式超时与正常收尾抢跑。
+
+### 5.2 多面板连接
+
+v1 目标是单操作者，但允许多个面板(多标签)同时连 `/panel/ws`:
+- 网关把 `job.new`/`job.cancelled`/`job.completed` **广播给所有面板**，新连接补发 `sync.active`，
+  使各标签状态同步。
+- **不做 job 所有权/锁**:任一面板都能发指令，按到达顺序处理，后到生效(last-write-wins)。
+- 多操作者的归属/抢占(`job.claim`、锁)是 operability roadmap。v1 明确假设:实际由一个人操作。
 
 ---
 
@@ -325,7 +378,13 @@ future 超时同样处理。
 
 - **已发送区**:每次"发送"后，该段文本移入此区，**锁定变灰不可改**(体现不可逆)。流式下此时 token 已泼出。
 - **草稿区**:自由编辑。点"发送" → `job.append{text}`，文本转入已发送区，草稿清空。
-- **+工具调用**:弹出表单，依据 `tools` 里选定 function 的 JSON Schema **动态生成字段**；操作者填参 → `job.tool_call{name, arguments(对象)}`。填参的繁琐程度即"该工具对模型是否友好"的体感信号(方向预留，不量化)。
+- **+工具调用**:选定 `tools` 里某个 function 后填参，提交为 `job.tool_call{name, arguments(对象)}`。
+  **v1 表单范围(刻意收窄，控制前端工作量)**:
+  - **必有**:一个 `arguments` 原始 JSON 编辑框，按所选 function 的 schema 预填**骨架**(required 键给空值)；
+    提交前做 JSON 合法性校验(可选再按 schema 校验)。
+  - **可选(锦上添花)**:为顶层**标量**属性(string/number/boolean/enum)渲染扁平输入框。
+  - **不做**:嵌套对象、数组、oneOf/anyOf 的递归表单生成——这类一律走原始 JSON 框。
+  - 填参越痛苦(尤其被迫手敲嵌套 JSON)，越说明"该工具对模型不友好"——这正是预留的信号方向，v1 不量化。
 - **结束**:下拉可选 `finish_reason`(默认按 §3.6 自动)；点击 → `job.finish` → 该 job 关闭。
 - 非流式 job 视觉上标注"非流式·客户端在等待，尽快回"，提醒操作者抢超时窗口。
 
@@ -372,6 +431,8 @@ README.md
 - `Job.mode` 字段已在；`core` 中"响应来源"逻辑集中在生成器/future 这一处，保持**单点可替换**，
   不把"操作者驱动"写死进路由。将来 observe/edit 模式只换响应来源，不动骨架。
 - `gateway/protocol.py` 是 Anthropic 适配缝。
+- **v1 直接存 OpenAI 形态的 `messages`/`tool_calls` 即可**，不预先抽象成"协议无关模型"
+  (CLAUDE.md 第 1 条)。Anthropic 落地时由其 Adapter 负责归一化，那次重构限定在该阶段、不在 v1 提前买单。
 - 这些缝的填充设计在 `docs/roadmap/`，**实现 v1 时不需要读**。
 
 ---
