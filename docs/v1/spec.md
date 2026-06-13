@@ -76,13 +76,16 @@ class Job:
 - `FINISHING`:操作者已点"结束"，收尾正在进行——流式下 `Finish` 事件已入队，但最终 chunk 与
   `[DONE]` 尚未冲刷完成；非流式下 future 已解出，但 JSON 尚未返回。可从 `PENDING` 或 `RESPONDING`
   进入(允许操作者不发任何内容直接结束)。此状态下再来的 `append`/`tool_call`/`finish` 一律丢弃。
-- `COMPLETED`:响应已完整发送、连接关闭。**只能由请求处理器在实际冲刷完成后设置**，不是收到
-  `finish` 就设。
+- `COMPLETED`:响应已交付完成。**只能由请求处理器设置**，不是收到 `finish` 就设。判定点按可观测的边界取:
+  - 流式:生成器 `yield "data: [DONE]\n\n"` 恢复后(ASGI 已取走该 chunk)置位。
+  - 非流式:`job.result` 正常解出、响应对象交还给框架(`return`)前置位。应用层无法观测"交还框架之后、
+    实际网络发送完成之前"这段,该极窄窗口的断连不保证识别(见 §9)。
 - `CANCELLED`:调用方断连、超时或内部错误，可从 `PENDING`/`RESPONDING`/`FINISHING` 任一状态进入。
   网关须发 `job.cancelled` 通知面板，让操作者停止响应。
 
-> 关键:`finish` 只把状态推进到 `FINISHING`，真正的 `COMPLETED` 由处理器在最后一个字节发出后才置。
-> 因此"`finish` 之后、冲刷完成之前发生断连"会落到 `FINISHING → CANCELLED`，状态合法，也不会误发完成通知。
+> 关键:`finish` 只把状态推进到 `FINISHING`，真正的 `COMPLETED` 由处理器在响应交付边界(流式 `[DONE]` 已 yield /
+> 非流式 JSON 即将 return)才置。因此"`finish` 之后、交付之前发生断连"会落到 `FINISHING → CANCELLED`，状态合法，
+> 也不会误发完成通知。
 
 ### 2.3 JobRegistry
 
@@ -306,11 +309,15 @@ async def chat(req: Request):
         return StreamingResponse(stream_job(job), media_type="text/event-stream")
     else:
         try:
-            return await asyncio.wait_for(job.result, timeout=NONSTREAM_HOLD_TIMEOUT)
+            payload = await asyncio.wait_for(job.result, timeout=NONSTREAM_HOLD_TIMEOUT)
         except asyncio.TimeoutError:
             mark_cancelled(job, "timeout")
             await panel.broadcast(job_cancelled_msg(job, "timeout"))
             return error_response(504, "operator_timeout", ...)   # §3.7
+        else:
+            mark_completed(job)                                   # 交付边界:future 已解出，即将 return
+            await panel.broadcast(job_completed_msg(job))
+            return json_response(payload)                         # 交还框架(应用层无更晚的钩子)
         finally:
             registry.remove(job.id)                               # 唯一移除点，见 §5.1
 
@@ -344,9 +351,11 @@ asyncio 单线程协作式调度，竞态只发生在 await 点的交错。据�
 
 - **注册表移除只有一个 owner**:请求处理器(流式生成器的收尾 / 非流式的 `finally`)是**唯一**
   从 `JobRegistry` 删除 Job 的地方。面板的 `job.finish` 只负责"投递收尾事件 / 解 future"，**绝不删除**。
-- **`COMPLETED` 也只由请求处理器设**:在最后一个字节发出后(流式 `[DONE]` 已 yield / 非流式 JSON 已返回)
+- **`COMPLETED` 也只由请求处理器设**:在响应交付边界(流式 `[DONE]` 已 yield / 非流式 JSON 即将 return)
   才置 `COMPLETED` 并广播 `job.completed`。面板的 `job.finish` 只把状态推进到 `FINISHING`。
-  这样 `finish` 之后、冲刷完成之前的断连会走 `FINISHING → CANCELLED`，不会误判为完成。
+  这样 `finish` 之后、交付之前的断连会走 `FINISHING → CANCELLED`，不会误判为完成。
+  注:非流式的"交付边界"取应用层能观测到的最晚点(`return` 之前);框架真正把字节发上网络是在 `return` 之后，
+  应用层无钩子可挂，那段极窄窗口的断连不识别(§9),不为它增加自定义 ASGI Response 的复杂度。
 - **终态幂等**:任何状态转移前先检查是否已是终态(`COMPLETED`/`CANCELLED`)，是则直接 no-op。
   "检查 + 置状态"之间**不得插入 await**，以此保证原子。
 - **断连竞态**:客户端断开 → 生成器/处理器置 `CANCELLED`、通知面板、移除。若此刻有面板消息并发
@@ -474,6 +483,10 @@ README.md
 - **吞吐量极低**:单人串行响应，多请求排队。这是 HaaS 的本质属性。
 - v1 无持久化，不支持 `n>1`/`logprobs`/`response_format`/旧版 functions。
 - v1 鉴权只校验 key 是否命中，无配额/过期/用量。
+- **非流式完成判定有一个不可观测的极窄窗口**:普通 FastAPI 路由 `return` 后才由框架把字节发上网络，
+  应用层拿不到"已发完"的回调。因此 `COMPLETED` 在 `return` 之前置位;若客户端恰在"已 return、字节尚未
+  发完"这段极短时间内断连，会被记为 `COMPLETED` 而非 `CANCELLED`。要消除它需自定义 ASGI Response 跟踪
+  最后一次 `send`，复杂度与 v1 收益不匹配,故接受此窗口。(流式无此问题:生成器在 `[DONE]` yield 恢复后置位。)
 
 ---
 
